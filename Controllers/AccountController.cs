@@ -86,7 +86,8 @@ public class AccountController(AppDbContext db, IHubContext<ChatHub> hub, ILogge
         await db.PushInstallations.Where(i => i.UserId == me).ExecuteUpdateAsync(setters => setters
             .SetProperty(i => i.UserId, (Guid?)null)
             .SetProperty(i => i.Token, (string?)null)
-            .SetProperty(i => i.TokenHash, (string?)null));
+            .SetProperty(i => i.TokenHash, (string?)null)
+            .SetProperty(i => i.Locale, (string?)null));
 
         var commerce = await db.CommerceAccounts.SingleOrDefaultAsync(a => a.UserId == me);
         if (commerce != null) {

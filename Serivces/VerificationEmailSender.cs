@@ -7,6 +7,9 @@ public interface IVerificationEmailSender
 {
     bool IsConfigured { get; }
     Task SendCodeAsync(string address, string code, CancellationToken cancellationToken);
+    // Backward-compatible test/provider seam: older senders retain their method.
+    Task SendCodeAsync(string address, string code, CancellationToken cancellationToken, string? locale)
+        => SendCodeAsync(address, code, cancellationToken);
 }
 
 /// Uses an explicitly configured SMTP provider with certificate validation and
@@ -38,15 +41,18 @@ public sealed class SmtpVerificationEmailSender : IVerificationEmailSender
     }
     public bool IsConfigured => ReadSettings() is not null;
 
-    public async Task SendCodeAsync(string address, string code, CancellationToken cancellationToken)
+    public Task SendCodeAsync(string address, string code, CancellationToken cancellationToken)
+        => SendCodeAsync(address, code, cancellationToken, null);
+
+    public async Task SendCodeAsync(string address, string code, CancellationToken cancellationToken, string? locale)
     {
         var settings = ReadSettings() ?? throw new InvalidOperationException("Verification email delivery is unavailable.");
         var email = new MimeMessage();
         email.From.Add(new MailboxAddress("ZULLO", settings.From));
         email.To.Add(MailboxAddress.Parse(address));
         email.Subject = $"ZULLO · {code}";
-        email.Body = new TextPart("plain") { Text =
-            $"Your ZULLO email verification code is {code}.\n\nIt expires in 15 minutes. Never share this code.\nIf you did not request a ZULLO account, ignore this email." };
+        email.Headers.Add("Content-Language", VerificationEmailCopy.Language(locale));
+        email.Body = new TextPart("plain") { Text = VerificationEmailCopy.Body(code, locale) };
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(deliveryBudget);
         var deliveryToken = deadline.Token;

@@ -1,3 +1,6 @@
+using Microsoft.AspNetCore.Mvc;
+using Zullo.Api.Controllers;
+using Zullo.Api.Dtos;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -18,10 +21,13 @@ public sealed class EmailVerificationTests
     {
         public bool IsConfigured { get; set; } = true;
         public string Code = "";
+        public string? Locale;
         public int Sends;
         public bool Fail;
         public Action? AfterAccept;
         public bool InternalTimeout;
+        public Task SendCodeAsync(string address, string code, CancellationToken cancellationToken, string? locale)
+        { Locale = locale; return SendCodeAsync(address, code, cancellationToken); }
         public Task SendCodeAsync(string address, string code, CancellationToken cancellationToken)
         { if (InternalTimeout) throw new OperationCanceledException("provider deadline"); if (Fail) throw new IOException("provider failure"); Code = code; Sends++; AfterAccept?.Invoke(); return Task.CompletedTask; }
     }
@@ -42,6 +48,39 @@ public sealed class EmailVerificationTests
         }
         public async ValueTask DisposeAsync() { await Db.DisposeAsync(); await Connection.DisposeAsync(); }
     }
+    [Theory]
+    [InlineData("system")]
+    [InlineData("xx")]
+    [InlineData("es\r\nX-Injected:bad")]
+    public async Task RegistrationAndResendRejectUnsupportedEmailLocaleBeforeDelivery(string locale)
+    {
+        await using var h = await Harness.Start();
+        using var attempts = new LoginAttemptService();
+        var controller = new AuthController(h.Db, new ConfigurationBuilder().Build(), attempts, h.Service);
+        Assert.IsType<BadRequestObjectResult>(await controller.Register(new RegisterRequestDto
+            { Email = "person@example.test", Password = "strong-password", Locale = locale }));
+        Assert.IsType<BadRequestObjectResult>(await controller.ResendVerification(new ResendEmailRequest
+            { ChallengeId = Guid.NewGuid(), Locale = locale }));
+        Assert.Equal(0, h.Mail.Sends);
+        Assert.Empty(await h.Db.PendingEmailRegistrations.ToListAsync());
+        Assert.Empty(await h.Db.Users.ToListAsync());
+    }
+
+    [Fact]
+    public async Task EmailLanguageUsesCurrentRegisterAndResendChoiceWithoutAStoredLocale()
+    {
+        await using var h = await Harness.Start();
+        var challenge = await h.Service.Begin("person@example.test", "strong-password", locale: "es");
+        Assert.Equal("es", h.Mail.Locale);
+        h.Time.Now += TimeSpan.FromSeconds(61);
+        challenge = await h.Service.Resend(challenge.ChallengeId, locale: "ar");
+        Assert.Equal("ar", h.Mail.Locale);
+        h.Time.Now += TimeSpan.FromSeconds(61);
+        await h.Service.Resend(challenge.ChallengeId);
+        Assert.Null(h.Mail.Locale); // Legacy requests still reach English-default sender.
+        Assert.Empty(await h.Db.Users.ToListAsync());
+    }
+
     [Fact] public async Task RegistrationCreatesNoUserAndPersistsOnlyHashesUntilOwnershipIsProven()
     {
         await using var h = await Harness.Start(); var challenge = await h.Service.Begin("person@example.test", "strong-password");

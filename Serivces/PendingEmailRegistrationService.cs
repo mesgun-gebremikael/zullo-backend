@@ -39,7 +39,7 @@ public sealed class PendingEmailRegistrationService(AppDbContext db, IConfigurat
             await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({"email-registration:" + email}, 0))", ct);
         return tx;
     }
-    public async Task<EmailChallenge> Begin(string email, string password, CancellationToken ct = default)
+    public async Task<EmailChallenge> Begin(string email, string password, CancellationToken ct = default, string? locale = null)
     {
         if (!sender.IsConfigured) throw new EmailVerificationFailure("verification_unavailable", 503);
         var gate = Gate(email); await gate.WaitAsync(ct);
@@ -58,7 +58,7 @@ public sealed class PendingEmailRegistrationService(AppDbContext db, IConfigurat
                 // A provider timeout after acceptance must not reset send limits.
                 await tx.CommitAsync(ct);
             }
-            await Deliver(pending, code, ct);
+            await Deliver(pending, code, ct, locale);
             return Describe(pending);
         }
         finally { gate.Release(); }
@@ -70,7 +70,7 @@ public sealed class PendingEmailRegistrationService(AppDbContext db, IConfigurat
         // A correct pending password may resume the form, but it grants no token.
         return Describe(pending);
     }
-    public async Task<EmailChallenge> Resend(Guid challenge, CancellationToken ct = default)
+    public async Task<EmailChallenge> Resend(Guid challenge, CancellationToken ct = default, string? locale = null)
     {
         if (!sender.IsConfigured) throw new EmailVerificationFailure("verification_unavailable", 503);
         var email = await db.PendingEmailRegistrations.AsNoTracking().Where(p => p.ChallengeId == challenge && p.ConsumedAtUtc == null).Select(p => p.Email).SingleOrDefaultAsync(ct);
@@ -88,7 +88,7 @@ public sealed class PendingEmailRegistrationService(AppDbContext db, IConfigurat
                 code = await PrepareIssue(pending, null, ct);
                 await tx.CommitAsync(ct);
             }
-            await Deliver(pending, code, ct);
+            await Deliver(pending, code, ct, locale);
             return Describe(pending);
         }
         finally { gate.Release(); }
@@ -108,11 +108,11 @@ public sealed class PendingEmailRegistrationService(AppDbContext db, IConfigurat
         await db.SaveChangesAsync(ct);
         return code;
     }
-    private async Task Deliver(PendingEmailRegistration pending, string code, CancellationToken ct)
+    private async Task Deliver(PendingEmailRegistration pending, string code, CancellationToken ct, string? locale)
     {
         // Only the ephemeral call argument contains the code. The durable row
         // contains hashes and cannot be verified until SMTP accepts delivery.
-        try { await sender.SendCodeAsync(pending.Email, code, ct); }
+        try { await sender.SendCodeAsync(pending.Email, code, ct, locale); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         { throw new EmailVerificationFailure("verification_delivery_failed", 503); }
         catch (Exception exception) when (exception is not OperationCanceledException)

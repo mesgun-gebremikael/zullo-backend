@@ -55,6 +55,7 @@ public class AppDbContext : DbContext
         modelBuilder.Entity<PushInstallation>().HasKey(i => i.Id);
         modelBuilder.Entity<PushInstallation>().Property(i => i.Token).HasMaxLength(4096);
         modelBuilder.Entity<PushInstallation>().Property(i => i.TokenHash).HasMaxLength(64);
+        modelBuilder.Entity<PushInstallation>().Property(i => i.Locale).HasMaxLength(16);
         modelBuilder.Entity<PushInstallation>().HasIndex(i => i.UserId);
         modelBuilder.Entity<PushInstallation>().HasIndex(i => i.TokenHash).IsUnique().HasFilter("\"TokenHash\" IS NOT NULL");
         modelBuilder.Entity<PushInstallation>().HasOne<User>().WithMany().HasForeignKey(i => i.UserId).OnDelete(DeleteBehavior.SetNull);

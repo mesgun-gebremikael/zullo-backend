@@ -679,6 +679,10 @@ namespace Zullo.Api.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<string>("Locale")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
                     b.Property<string>("Token")
                         .HasMaxLength(4096)
                         .HasColumnType("character varying(4096)");

@@ -256,7 +256,7 @@ namespace Zullo.Api.Controllers
             }
 
             var result = await PushInstallationService.Update(_db, meId, dto.Token,
-                dto.InstallationId, dto.Version, clear: false, HttpContext.RequestAborted);
+                dto.InstallationId, dto.Version, clear: false, HttpContext.RequestAborted, dto.Locale);
             return PushClaimResponse(result, "Device token saved");
         }
 

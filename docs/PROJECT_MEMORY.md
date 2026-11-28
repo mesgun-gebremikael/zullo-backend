@@ -33,3 +33,6 @@ Nyregistrering avvisar lösenord över72 UTF-8-byte innan hashning eller mejluts
 
 ## Inställningsgranskning 27 november 2026
 Alla synliga inställningskategorier har kartlagts i docs/SETTINGS_BACKEND_AUDIT.md. Sekretess-PATCH ändrar endast uttryckligen skickade fält och tillåter avstängning efter utgånget abonnemang. Paus kräver uttrycklig bool; rapport mot saknad användare ger404. 332 Release-tester passerade, inga överhoppade. Ingen migration, SMTP-aktivering, betalningsaktivering, merge eller produktion. Telefonprov och butikssandbox återstår.
+
+## Kundspråk 28 november 2026
+Pushinstallationer stöder validerat manuellt språk eller systemläge med färsk versionsordning. Systemläge använder OS-resursnycklar, manuellt läge generiska texter från de40 granskade ARB-katalogerna. Ägarbyte/utloggning/kontostängning rensar språkval; bakåtkompatibla klienter bevaras. Additiv nullable installationsspråkkolumn förberedd och testad i isolerad PostgreSQL, ej körd i produktion. Verifieringsmejl får40 mallar från samma kataloger och register/återsändning accepterar upplöst appspråk. SMTP är fortsatt pausat.352 Release-tester utan överhoppade eller kompilatorvarningar; riktig isolerad PostgreSQL-kontroll passerade. Se PUSH_LANGUAGE.md och VERIFICATION_EMAIL_LOCALIZATION.md. Ingen produktion/merge/betalning eller faktisk e-post/push aktiverad.

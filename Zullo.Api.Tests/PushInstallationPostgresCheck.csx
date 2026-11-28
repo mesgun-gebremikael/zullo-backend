@@ -27,11 +27,11 @@ try
     var a = new User { Email = "push-a@example.test" };
     var b = new User { Email = "push-b@example.test" };
     await using (var seed = Db()) { seed.Users.AddRange(a, b); await seed.SaveChangesAsync(); }
-    async Task<PushClaimResult> Claim(Guid user, string? token, Guid installation, long version, bool clear = false)
+    async Task<PushClaimResult> Claim(Guid user, string? token, Guid installation, long version, bool clear = false, string? locale = null)
     {
         await using var db = Db();
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        return await PushInstallationService.Update(db, user, token, installation, version, clear, limit.Token);
+        return await PushInstallationService.Update(db, user, token, installation, version, clear, limit.Token, locale);
     }
     async Task AssertOwner(Guid owner, string token, Guid installation, long version)
     {
@@ -54,6 +54,28 @@ try
         }
         throw new Exception("Expected a real PostgreSQL advisory-lock waiter; in-process fallback is not sufficient evidence.");
     }
+
+    // Locale is versioned metadata on the same token/installation lease. A
+    // delayed previous owner must not restore their language after a new claim.
+    var languageInstall = Guid.NewGuid();
+    const string languageToken = "pg-locale-token";
+    if (await Claim(a.Id, languageToken, languageInstall, 1, locale: "es") != PushClaimResult.Saved)
+        throw new Exception("Localized installation claim failed.");
+    if (await Claim(a.Id, languageToken, languageInstall, 1, locale: "de") != PushClaimResult.Stale)
+        throw new Exception("Same-version locale change was not rejected.");
+    if (await Claim(a.Id, languageToken, languageInstall, 2, locale: "system") != PushClaimResult.Saved)
+        throw new Exception("Automatic phone-language claim failed.");
+    await using (var verifySystem = Db())
+        if ((await verifySystem.PushInstallations.SingleAsync(i => i.Id == languageInstall)).Locale != null)
+            throw new Exception("Automatic language did not clear the explicit override.");
+    if (await Claim(b.Id, languageToken, languageInstall, 3, locale: "ar") != PushClaimResult.Saved)
+        throw new Exception("New localized installation owner failed.");
+    if (await Claim(a.Id, languageToken, languageInstall, 2, locale: "system") != PushClaimResult.Stale)
+        throw new Exception("Previous owner replaced a newer language choice.");
+    await AssertOwner(b.Id, languageToken, languageInstall, 3);
+    await using (var verifyLanguage = Db())
+        if ((await verifyLanguage.PushInstallations.SingleAsync(i => i.Id == languageInstall)).Locale != "ar")
+            throw new Exception("Localized owner preference was not persisted.");
 
     var shared = Guid.NewGuid();
     const string sharedToken = "pg-highest-version-token";

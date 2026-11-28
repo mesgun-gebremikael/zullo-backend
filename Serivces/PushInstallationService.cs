@@ -58,11 +58,16 @@ public static class PushInstallationService
     }
 
     public static async Task<PushClaimResult> Update(AppDbContext db, Guid userId, string? token,
-        Guid? installationId, long? version, bool clear, CancellationToken cancellation = default)
+        Guid? installationId, long? version, bool clear, CancellationToken cancellation = default, string? locale = null)
     {
         token = token?.Trim();
+        var localeProvided = locale != null;
+        var useSystemLocale = string.Equals(locale?.Trim(), "system", StringComparison.OrdinalIgnoreCase);
+        var requestedLocale = locale == null || useSystemLocale ? null : PushNotificationCopy.Normalize(locale);
+        if (localeProvided && !useSystemLocale && requestedLocale == null) return PushClaimResult.Invalid;
         var modern = installationId.HasValue || version.HasValue;
         if (modern && (installationId == null || installationId == Guid.Empty || version is null or <= 0)) return PushClaimResult.Invalid;
+        if (localeProvided && (!modern || clear)) return PushClaimResult.Invalid;
         if (!clear && (string.IsNullOrEmpty(token) || token.Length > 4096)) return PushClaimResult.Invalid;
         await using var databaseGate = await DatabaseGate(db, cancellation);
         await using var installGate = await InstallGate(installationId ?? userId, cancellation);
@@ -71,14 +76,14 @@ public static class PushInstallationService
         // than taking additional locks out of order or overwriting stale data.
         for (var attempt = 0; attempt < 4; attempt++)
         {
-            var result = await UpdateAttempt(db, userId, token, installationId, version, clear, modern, cancellation);
+            var result = await UpdateAttempt(db, userId, token, installationId, version, clear, modern, requestedLocale, localeProvided, cancellation);
             if (result.HasValue) return result.Value;
         }
         return PushClaimResult.Stale;
     }
 
     private static async Task<PushClaimResult?> UpdateAttempt(AppDbContext db, Guid userId, string? token,
-        Guid? installationId, long? version, bool clear, bool modern, CancellationToken cancellation)
+        Guid? installationId, long? version, bool clear, bool modern, string? locale, bool localeProvided, CancellationToken cancellation)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(cancellation);
         if (db.Database.IsNpgsql())
@@ -125,7 +130,7 @@ public static class PushInstallationService
             {
                 var identical = version == binding.Version && (clear
                     ? binding.UserId == null && binding.Token == null
-                    : binding.UserId == userId && binding.Token == token);
+                    : binding.UserId == userId && binding.Token == token && (!localeProvided || binding.Locale == locale));
                 return identical ? PushClaimResult.Saved : PushClaimResult.Stale;
             }
             if (!modern)
@@ -156,16 +161,19 @@ public static class PushInstallationService
                         var legacyHash = Hash(user.DeviceToken);
                         if (!await db.PushInstallations.AnyAsync(i => i.TokenHash == legacyHash, cancellation)) user.DeviceToken = null;
                     }
-                    binding.UserId = null; binding.Token = null; binding.TokenHash = null;
+                    binding.UserId = null; binding.Token = null; binding.TokenHash = null; binding.Locale = null;
                 }
                 else
                 {
                     var hash = Hash(token!);
                     foreach (var otherBinding in await db.PushInstallations.Where(i => i.Id != binding.Id && i.TokenHash == hash).ToListAsync(cancellation))
-                    { otherBinding.UserId = null; otherBinding.Token = null; otherBinding.TokenHash = null; }
+                    { otherBinding.UserId = null; otherBinding.Token = null; otherBinding.TokenHash = null; otherBinding.Locale = null; }
                     // Flush a released unique hash before assigning it to another row.
                     await db.SaveChangesAsync(cancellation);
                     foreach (var other in await db.Users.Where(u => u.Id != userId && u.DeviceToken == token).ToListAsync(cancellation)) other.DeviceToken = null;
+                    // Omitted locale preserves an existing same-owner preference.
+                    // A new owner must never inherit the previous account's choice.
+                    binding.Locale = localeProvided ? locale : (binding.UserId == userId ? binding.Locale : null);
                     binding.UserId = userId; binding.Token = token; binding.TokenHash = hash;
                     user.DeviceToken = token;
                 }

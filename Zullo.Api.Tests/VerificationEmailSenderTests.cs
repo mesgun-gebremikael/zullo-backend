@@ -11,12 +11,13 @@ public class VerificationEmailSenderTests
     private sealed class Transport(string failure = "") : IVerificationSmtpTransport
     {
         public bool Sent, Disposed;
+        public MimeMessage? Message;
         public SecureSocketOptions Security;
         public Task ConnectAsync(string host, int port, SecureSocketOptions security, CancellationToken ct)
         { Security = security; return Step("connect", ct); }
         public Task AuthenticateAsync(string username, string password, CancellationToken ct) => Step("auth", ct);
         public Task SendAsync(MimeMessage message, CancellationToken ct)
-        { if (failure == "send") throw new IOException("send failure"); Sent = true; return Task.CompletedTask; }
+        { Message = message; if (failure == "send") throw new IOException("send failure"); Sent = true; return Task.CompletedTask; }
         public Task DisconnectAsync(bool quit, CancellationToken ct) => Step("disconnect", ct);
         private Task Step(string stage, CancellationToken ct) => failure == "hang" ? Task.Delay(Timeout.Infinite, ct) : failure == stage ? throw new IOException(stage) : Task.CompletedTask;
         public void Dispose() => Disposed = true;
@@ -28,6 +29,45 @@ public class VerificationEmailSenderTests
         ["EmailVerification:Smtp:Username"] = "configured-sender", ["EmailVerification:Smtp:Password"] = "test-only-secret",
         ["EmailVerification:Smtp:Security"] = mode,
     }).Build();
+
+    [Theory]
+    [InlineData("es", "es")]
+    [InlineData("ar", "ar")]
+    [InlineData("zh_Hant", "zh-Hant")]
+    [InlineData(null, "en")]
+    [InlineData("unsupported", "en")]
+    public async Task VerificationBodyAndLanguageFollowRequestedLocaleWithoutNetwork(string? locale, string expected)
+    {
+        var transport = new Transport();
+        var sender = new SmtpVerificationEmailSender(Settings(), () => transport);
+        await sender.SendCodeAsync("owner@example.test", "123456", default, locale);
+        Assert.NotNull(transport.Message);
+        Assert.Equal(expected, transport.Message.Headers["Content-Language"]);
+        Assert.Equal("ZULLO · 123456", transport.Message.Subject);
+        var text = transport.Message.TextBody;
+        Assert.Contains("123456", text);
+        Assert.Contains("15", text);
+        Assert.DoesNotContain("{value0}", text);
+        if (expected == "es") Assert.Contains("caduca", text, StringComparison.OrdinalIgnoreCase);
+        if (expected == "ar") Assert.DoesNotContain("Your ZULLO", text);
+        if (expected == "en") Assert.Contains("Never share this code", text);
+    }
+
+    [Fact]
+    public void EverySelectableLanguageHasACompleteVerificationTemplate()
+    {
+        Assert.Equal(40, VerificationEmailCopy.Languages.Count);
+        foreach (var locale in VerificationEmailCopy.Languages)
+        {
+            var text = VerificationEmailCopy.Body("987654", locale);
+            Assert.Contains("987654", text);
+            var digits = string.Concat(text.Select(ch => char.IsDigit(ch)
+                ? char.GetNumericValue(ch).ToString(System.Globalization.CultureInfo.InvariantCulture) : ch.ToString()));
+            Assert.Contains("15", digits);
+            Assert.DoesNotContain("{value0}", text);
+            Assert.Equal(locale, VerificationEmailCopy.Normalize(locale.Replace('-', '_')));
+        }
+    }
 
     [Theory]
     [InlineData("connect")]

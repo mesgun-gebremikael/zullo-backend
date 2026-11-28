@@ -21,7 +21,7 @@ namespace Zullo.Api.Controllers
         [System.ComponentModel.DataAnnotations.RegularExpression("^[0-9]{6}$")]
         public string Code { get; set; } = "";
     }
-    public sealed class ResendEmailRequest { public Guid ChallengeId { get; set; } }
+    public sealed class ResendEmailRequest { public Guid ChallengeId { get; set; } [System.ComponentModel.DataAnnotations.StringLength(16)] public string? Locale { get; set; } }
 
     [ApiController]
     [Route("api/auth")]
@@ -45,6 +45,8 @@ namespace Zullo.Api.Controllers
         [HttpPost("register")]
         public async Task<IActionResult> Register([FromBody] RegisterRequestDto request)
         {
+            if (request.Locale is not null && VerificationEmailCopy.Normalize(request.Locale) is null)
+                return BadRequest(new { code = "invalid_locale", message = "Unsupported app language." });
             if (!EmailAddressPolicy.TryNormalize(request.Email, out var email))
                 return BadRequest(new { code = "invalid_email", message = "Invalid email address." });
             var suggestion = EmailAddressPolicy.SuggestAddress(email);
@@ -52,7 +54,7 @@ namespace Zullo.Api.Controllers
             try
             {
                 return StatusCode(StatusCodes.Status202Accepted,
-                    await _verification.Begin(email, request.Password, HttpContext?.RequestAborted ?? default));
+                    await _verification.Begin(email, request.Password, HttpContext?.RequestAborted ?? default, request.Locale));
             }
             catch (EmailVerificationFailure failure) { return VerificationError(failure); }
         }
@@ -74,7 +76,9 @@ namespace Zullo.Api.Controllers
         [HttpPost("resend-verification")]
         public async Task<IActionResult> ResendVerification([FromBody] ResendEmailRequest request)
         {
-            try { return StatusCode(StatusCodes.Status202Accepted, await _verification.Resend(request.ChallengeId, HttpContext?.RequestAborted ?? default)); }
+            if (request.Locale is not null && VerificationEmailCopy.Normalize(request.Locale) is null)
+                return BadRequest(new { code = "invalid_locale", message = "Unsupported app language." });
+            try { return StatusCode(StatusCodes.Status202Accepted, await _verification.Resend(request.ChallengeId, HttpContext?.RequestAborted ?? default, request.Locale)); }
             catch (EmailVerificationFailure failure) { return VerificationError(failure); }
         }
 
