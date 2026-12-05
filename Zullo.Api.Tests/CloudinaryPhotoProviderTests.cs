@@ -15,7 +15,7 @@ public class CloudinaryPhotoProviderTests
     sealed class Handler(Func<HttpRequestMessage, Task<HttpResponseMessage>> action) : HttpMessageHandler {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellation) => action(request);
     }
-    static CloudinaryPhotoProvider Provider(Func<HttpRequestMessage, Task<HttpResponseMessage>> action, bool enabled = true) => new(new HttpClient(new Handler(action)),
+    static CloudinaryPhotoProvider Provider(Func<HttpRequestMessage, Task<HttpResponseMessage>> action, bool enabled = true, TimeSpan? timeout = null) => new(new HttpClient(new Handler(action)) { Timeout = timeout ?? TimeSpan.FromSeconds(50) },
         new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["Photos:Enabled"] = enabled.ToString(), ["Cloudinary:CloudName"] = "test-cloud", ["Cloudinary:ApiKey"] = "test-key", ["Cloudinary:ApiSecret"] = Secret }).Build());
     static OwnedPhoto Photo() {
         var photo = new OwnedPhoto { Id = Guid.NewGuid(), UserId = Guid.NewGuid(), CloudName = "test-cloud", UploadAttempts = 1 };
@@ -140,4 +140,92 @@ public class CloudinaryPhotoProviderTests
         var disabled = Provider(_ => throw new Exception("No network allowed"), false);
         Assert.False(disabled.Enabled); Assert.Equal("not_configured", (await Assert.ThrowsAsync<PhotoProviderException>(() => disabled.Upload(photo, PhotoManagementTests.Image, default))).Code);
     }
+    [Fact]
+    public async Task OversizedProviderJsonIsRejectedEvenWhenItContainsAValidResource()
+    {
+        var photo = Photo();
+        var resource = await Resource(photo).Content.ReadAsStringAsync();
+        var body = resource + new string(' ', 128 * 1024);
+        var provider = Provider(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) }));
+        var failure = await Assert.ThrowsAsync<PhotoProviderException>(() => provider.Upload(photo, PhotoManagementTests.Image, default));
+        Assert.Equal("invalid_provider_response", failure.Code);
+    }
+
+    sealed class ResponseStream(byte[]? bytes = null, bool fail = false) : Stream
+    {
+        private int offset;
+        public int BytesRead => offset;
+        public bool Disposed { get; private set; }
+        public TaskCompletionSource Reading { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int start, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int start, int count) => throw new NotSupportedException();
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellation = default)
+        {
+            Reading.TrySetResult();
+            if (fail) throw new IOException("private provider diagnostic");
+            if (bytes == null) await Task.Delay(Timeout.InfiniteTimeSpan, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            var count = Math.Min(buffer.Length, bytes!.Length - offset);
+            bytes.AsMemory(offset, count).CopyTo(buffer);
+            offset += count;
+            return count;
+        }
+        protected override void Dispose(bool disposing) { Disposed = true; base.Dispose(disposing); }
+    }
+
+    [Fact]
+    public async Task UnknownLengthOversizedBodyStopsReadingBeforeBufferingTheWholeResponse()
+    {
+        var photo = Photo();
+        var json = await Resource(photo).Content.ReadAsStringAsync();
+        var stream = new ResponseStream(Encoding.UTF8.GetBytes(json + new string(' ', 512 * 1024)));
+        var content = new StreamContent(stream);
+        Assert.Null(content.Headers.ContentLength);
+        var provider = Provider(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content }));
+        Assert.Equal("invalid_provider_response", (await Assert.ThrowsAsync<PhotoProviderException>(() => provider.Upload(photo, PhotoManagementTests.Image, default))).Code);
+        Assert.InRange(stream.BytesRead, 128 * 1024, 128 * 1024 + 8192);
+        Assert.True(stream.Disposed);
+    }
+
+    [Fact]
+    public async Task CallerCancellationStopsAStalledResponseBody()
+    {
+        var stream = new ResponseStream();
+        using var cancellation = new CancellationTokenSource();
+        var provider = Provider(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) }));
+        var pending = provider.Upload(Photo(), PhotoManagementTests.Image, cancellation.Token);
+        await stream.Reading.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(stream.Disposed);
+    }
+
+    [Fact]
+    public async Task ProviderDeadlineStillBoundsBodyReadingAfterHeadersArrive()
+    {
+        var stream = new ResponseStream();
+        var provider = Provider(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) }), timeout: TimeSpan.FromMilliseconds(100));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => provider.Upload(Photo(), PhotoManagementTests.Image, default).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(stream.Disposed);
+    }
+
+    [Fact]
+    public async Task ResponseReadFailureIsClassifiedWithoutLeakingProviderDiagnostics()
+    {
+        var stream = new ResponseStream(fail: true);
+        var provider = Provider(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) }));
+        var failure = await Assert.ThrowsAsync<PhotoProviderException>(() => provider.Upload(Photo(), PhotoManagementTests.Image, default));
+        Assert.Equal("invalid_provider_response", failure.Code);
+        Assert.DoesNotContain("private provider diagnostic", failure.ToString());
+        Assert.True(stream.Disposed);
+    }
+
 }

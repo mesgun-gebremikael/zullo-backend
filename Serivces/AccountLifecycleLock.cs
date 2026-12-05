@@ -7,9 +7,9 @@ namespace Zullo.Api.Services;
 // Closure/pause exclusively locks this key before changing account state.
 public static class AccountLifecycleLock
 {
-    public static async Task Shared(AppDbContext db, Guid user)
+    public static async Task Shared(AppDbContext db, Guid user, CancellationToken cancellation = default)
     {
-        if (db.Database.IsNpgsql()) await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock_shared(hashtextextended({"account:" + user}, 0))");
+        if (db.Database.IsNpgsql()) await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock_shared(hashtextextended({"account:" + user}, 0))", cancellation);
     }
     public static async Task Exclusive(AppDbContext db, Guid user)
     {
