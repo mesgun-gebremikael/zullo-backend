@@ -20,7 +20,7 @@ public sealed class MatchNotificationDispatcher(AppDbContext db, PushNotificatio
             var candidate = await db.MatchNotifications.AsNoTracking().SingleOrDefaultAsync(n => n.Id == id, cancellation);
             if (candidate == null) continue;
             await using var databaseGate = await PushInstallationService.DatabaseGate(db, cancellation);
-            await using var transaction = await RelationTransaction.Begin(db, candidate.RecipientUserId, candidate.OtherUserId);
+            await using var transaction = await RelationTransaction.Begin(db, candidate.RecipientUserId, candidate.OtherUserId, cancellation);
             // Another worker may have completed the item while this worker waited.
             var row = await db.MatchNotifications.SingleOrDefaultAsync(n => n.Id == id, cancellation);
             if (row == null || row.SentAtUtc != null || row.CancelledAtUtc != null || row.NextAttemptAtUtc > DateTime.UtcNow)

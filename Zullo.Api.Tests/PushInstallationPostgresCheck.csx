@@ -55,6 +55,56 @@ try
         throw new Exception("Expected a real PostgreSQL advisory-lock waiter; in-process fallback is not sufficient evidence.");
     }
 
+    // A failed relation-lock acquisition must not strand its transaction in a
+    // reusable context (and keep already-acquired locks until context disposal).
+    await using (var blocker = Db())
+    await using (var waiting = Db())
+    {
+        await using var held = await blocker.Database.BeginTransactionAsync();
+        await AccountLifecycleLock.Exclusive(blocker, a.Id);
+        waiting.Database.SetCommandTimeout(1);
+        try
+        {
+            await using var unexpected = await RelationTransaction.Begin(waiting, a.Id, b.Id);
+            throw new Exception("A contended lifecycle lock unexpectedly succeeded.");
+        }
+        catch (NpgsqlException) { }
+        if (waiting.Database.CurrentTransaction != null)
+            throw new Exception("Failed relation lock left an active transaction in its context.");
+        await waiting.Database.ExecuteSqlRawAsync("SELECT 1");
+        await using var recovered = await waiting.Database.BeginTransactionAsync();
+    }
+
+    // Cancellation must interrupt either kind of actual database lock wait,
+    // dispose the unreturned transaction and leave this context reusable.
+    foreach (var lifecycle in new[] { true, false })
+    {
+        await using var blocker = Db();
+        await using var waiting = Db();
+        await using var held = await blocker.Database.BeginTransactionAsync();
+        if (lifecycle) await AccountLifecycleLock.Exclusive(blocker, a.Id);
+        else
+        {
+            var pair = string.CompareOrdinal(a.Id.ToString(), b.Id.ToString()) < 0
+                ? $"{a.Id}:{b.Id}" : $"{b.Id}:{a.Id}";
+            await blocker.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({pair}, 0))");
+        }
+        using var cancel = new CancellationTokenSource();
+        var acquiring = RelationTransaction.Begin(waiting, a.Id, b.Id, cancel.Token);
+        await WaitForAdvisoryWaiter();
+        cancel.Cancel();
+        try
+        {
+            await using var unexpected = await acquiring.WaitAsync(TimeSpan.FromSeconds(5));
+            throw new Exception("A canceled relation lock unexpectedly succeeded.");
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+        if (waiting.Database.CurrentTransaction != null)
+            throw new Exception("Canceled relation lock left an active transaction in its context.");
+        await waiting.Database.ExecuteSqlRawAsync("SELECT 1");
+        await using var recovered = await waiting.Database.BeginTransactionAsync();
+    }
+
     // Locale is versioned metadata on the same token/installation lease. A
     // delayed previous owner must not restore their language after a new claim.
     var languageInstall = Guid.NewGuid();
@@ -204,7 +254,7 @@ try
         }
         catch (DbUpdateException error) when (error.InnerException is PostgresException pg && pg.SqlState == PostgresErrorCodes.UniqueViolation) { }
     }
-    Console.WriteLine("PASS: real PostgreSQL parallel claims, highest version, stale logout, tombstones, cross-connection delivery locking, stale tracked owner/version refresh and token-digest uniqueness.");
+    Console.WriteLine("PASS: real PostgreSQL parallel claims, highest version, stale logout, tombstones, cross-connection delivery locking, canceled/failed relation-lock cleanup, stale tracked owner/version refresh and token-digest uniqueness.");
 }
 finally
 {
