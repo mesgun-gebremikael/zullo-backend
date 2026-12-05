@@ -43,13 +43,35 @@ public class CloudinaryPhotoProvider(HttpClient client, IConfiguration configura
         var signature = Sign(fields, Secret);
         fields["signature"] = signature; fields["api_key"] = Key;
     }
+    private const int MaxResponseBytes = 128 * 1024;
+    private CancellationTokenSource Deadline(CancellationToken cancellation)
+    {
+        var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        var budget = TimeSpan.FromSeconds(50);
+        if (client.Timeout > TimeSpan.Zero && client.Timeout < budget) budget = client.Timeout;
+        deadline.CancelAfter(budget);
+        return deadline;
+    }
     private async Task<JsonDocument> Body(HttpResponseMessage response, CancellationToken cancellation)
     {
         if (!response.IsSuccessStatusCode) throw new PhotoProviderException($"provider_http_{(int)response.StatusCode}");
         try {
-            await response.Content.LoadIntoBufferAsync(128 * 1024);
-            return JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellation), new JsonDocumentOptions { MaxDepth = 24 });
-        } catch (Exception ex) when (ex is JsonException or HttpRequestException) { throw new PhotoProviderException("invalid_provider_response"); }
+            // Default HttpClient buffering happens before this method. Read only
+            // headers first at each call site, then bound and cancel the actual
+            // response stream rather than checking an already-buffered body.
+            if (response.Content.Headers.ContentLength > MaxResponseBytes)
+                throw new PhotoProviderException("invalid_provider_response");
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellation);
+            using var body = new MemoryStream();
+            var buffer = new byte[8192];
+            int read;
+            while ((read = await stream.ReadAsync(buffer, cancellation)) != 0) {
+                if (body.Length + read > MaxResponseBytes)
+                    throw new PhotoProviderException("invalid_provider_response");
+                body.Write(buffer, 0, read);
+            }
+            return JsonDocument.Parse(body.ToArray(), new JsonDocumentOptions { MaxDepth = 24 });
+        } catch (Exception ex) when (ex is JsonException or HttpRequestException or IOException) { throw new PhotoProviderException("invalid_provider_response"); }
     }
     private VerifiedPhoto Parse(JsonElement root, string publicId, OwnedPhoto? owner = null, bool delivery = true)
     {
@@ -83,9 +105,11 @@ public class CloudinaryPhotoProvider(HttpClient client, IConfiguration configura
     private async Task<VerifiedPhoto?> Inspect(string publicId, OwnedPhoto? owner, CancellationToken cancellation, bool forDeletion = false)
     {
         Configured(owner);
+        using var deadline = Deadline(cancellation);
+        cancellation = deadline.Token;
         using var request = new HttpRequestMessage(HttpMethod.Get, Endpoint($"resources/image/upload/{Uri.EscapeDataString(publicId)}?context=true"));
         request.Headers.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes($"{Key}:{Secret}")));
-        using var response = await client.SendAsync(request, cancellation);
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation);
         if (response.StatusCode == HttpStatusCode.NotFound) return null;
         using var json = await Body(response, cancellation);
         return Parse(json.RootElement, publicId, owner, delivery: !forDeletion);
@@ -99,6 +123,8 @@ public class CloudinaryPhotoProvider(HttpClient client, IConfiguration configura
     public async Task<VerifiedPhoto> Upload(OwnedPhoto photo, byte[] bytes, CancellationToken cancellation)
     {
         Configured(photo);
+        using var deadline = Deadline(cancellation);
+        cancellation = deadline.Token;
         var publicId = $"zullo_owned/{photo.UserId:N}/{photo.Id:N}";
         if (photo.PublicId != publicId) throw new PhotoProviderException("ownership_mismatch");
         // Reconcile a lost earlier response before sending a second upload.
@@ -116,7 +142,8 @@ public class CloudinaryPhotoProvider(HttpClient client, IConfiguration configura
         foreach (var pair in fields) form.Add(new StringContent(pair.Value), pair.Key);
         var file = new ByteArrayContent(bytes); file.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
         form.Add(file, "file", "photo");
-        using var response = await client.PostAsync(Endpoint("image/upload"), form, cancellation);
+        using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint("image/upload")) { Content = form };
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation);
         // An overlapping provider operation may already own this exact public ID.
         if (response.StatusCode == HttpStatusCode.Conflict) return await Inspect(publicId, photo, cancellation) ?? throw new PhotoProviderException("upload_not_confirmed");
         using var json = await Body(response, cancellation);
@@ -126,6 +153,8 @@ public class CloudinaryPhotoProvider(HttpClient client, IConfiguration configura
     public async Task Delete(OwnedPhoto photo, CancellationToken cancellation)
     {
         Configured(photo);
+        using var deadline = Deadline(cancellation);
+        cancellation = deadline.Token;
         if (photo.PublicId == null || (photo.LegacyApprovedAtUtc == null && photo.PublicId != $"zullo_owned/{photo.UserId:N}/{photo.Id:N}"))
             throw new PhotoProviderException("ownership_mismatch");
         if (photo.LegacyApprovedAtUtc != null && (photo.LegacyApprovalDigest == null || photo.ProviderAssetId == null || !photo.PublicId.StartsWith("zullo_profiles/", StringComparison.Ordinal)))
@@ -138,13 +167,13 @@ public class CloudinaryPhotoProvider(HttpClient client, IConfiguration configura
             Content = JsonContent.Create(new { asset_ids = new[] { resource.AssetId }, invalidate = true })
         };
         request.Headers.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes($"{Key}:{Secret}")));
-        using var response = await client.SendAsync(request, cancellation);
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation);
         using var json = await Body(response, cancellation);
         // Do not assume that HTTP 200 means erasure succeeded. Confirm absence
         // using that same immutable ID; a lost response is safe to retry.
         using var confirmation = new HttpRequestMessage(HttpMethod.Get, Endpoint($"resources/{Uri.EscapeDataString(resource.AssetId)}"));
         confirmation.Headers.Authorization = request.Headers.Authorization;
-        using var checkedResponse = await client.SendAsync(confirmation, cancellation);
+        using var checkedResponse = await client.SendAsync(confirmation, HttpCompletionOption.ResponseHeadersRead, cancellation);
         if (checkedResponse.StatusCode != HttpStatusCode.NotFound) throw new PhotoProviderException("delete_not_confirmed");
     }
 }
