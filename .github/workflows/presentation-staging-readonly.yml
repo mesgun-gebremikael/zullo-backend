@@ -28,3 +28,21 @@ jobs:
             fi
           done
           exit "$failed"
+      - name: Confirm protected presentation routes without accounts or data writes
+        shell: bash
+        run: |
+          api='https://zullo-staging-api.onrender.com'
+          failed=0
+          for path in '/me/account' '/me/profile' '/swipe/feed' '/likes/received/summary' '/likes/received' '/matches' '/messages/thread-page'; do
+            result="$(curl --connect-timeout 10 --max-time 30 --silent --show-error --output /dev/null --write-out '%{http_code}' "$api$path")" || result='000'
+            printf '%s: HTTP %s (expected 401 without credentials)\n' "$path" "$result"
+            if test "$result" != 401; then failed=1; fi
+          done
+          result="$(curl --connect-timeout 10 --max-time 30 --silent --show-error --request POST --header 'Content-Type: application/json' --data '{"email":"","password":""}' --output /dev/null --write-out '%{http_code}' "$api/api/auth/login")" || result='000'
+          printf '/api/auth/login: HTTP %s (expected 400 validation, no account used)\n' "$result"
+          if test "$result" != 400; then failed=1; fi
+          result="$(curl --connect-timeout 10 --max-time 30 --silent --show-error --request POST --output /dev/null --write-out '%{http_code}' "$api/hubs/chat/negotiate?negotiateVersion=1")" || result='000'
+          printf '/hubs/chat/negotiate: HTTP %s (expected 401 without credentials)\n' "$result"
+          if test "$result" != 401; then failed=1; fi
+          echo 'These route checks do not prove successful account login, swipes, matches or messages.' >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
