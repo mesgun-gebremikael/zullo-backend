@@ -46,3 +46,24 @@ jobs:
           if test "$result" != 401; then failed=1; fi
           echo 'These route checks do not prove successful account login, swipes, matches or messages.' >> "$GITHUB_STEP_SUMMARY"
           exit "$failed"
+      - name: Six concurrent read-only readiness requests
+        shell: bash
+        run: |
+          api='https://zullo-staging-api.onrender.com'
+          pids=()
+          for slot in 1 2 3 4 5 6; do
+            (
+              result="$(curl --connect-timeout 10 --max-time 30 --silent --show-error --output "$RUNNER_TEMP/zullo-concurrent-$slot.body" --write-out '%{http_code}' "$api/health/ready")" || result='000'
+              if test "$result" = 200 && test "$(cat "$RUNNER_TEMP/zullo-concurrent-$slot.body")" = Healthy; then
+                printf 'Client %s: HTTP 200 Healthy\n' "$slot"
+              else
+                printf 'Client %s: FAIL HTTP %s\n' "$slot" "$result"
+                exit 1
+              fi
+            ) &
+            pids+=("$!")
+          done
+          failed=0
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          echo 'Six simultaneous readiness requests tested. This is not six signed-in emulators or an end-to-end chat load test.' >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
