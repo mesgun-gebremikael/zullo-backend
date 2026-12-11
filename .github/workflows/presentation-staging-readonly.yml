@@ -1,0 +1,30 @@
+name: Presentation staging read-only health
+on:
+  push:
+    branches: [demo/render-health-12dec]
+permissions:
+  contents: read
+jobs:
+  staging-health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - name: Read-only public health checks (no deploy or database changes)
+        shell: bash
+        run: |
+          api='https://zullo-staging-api.onrender.com'
+          failed=0
+          for endpoint in live ready; do
+            result="$(curl --connect-timeout 10 --max-time 120 --silent --show-error --output "$RUNNER_TEMP/zullo-$endpoint.body" --write-out '%{http_code}' "$api/health/$endpoint")" || result='000'
+            bytes=0
+            if test -f "$RUNNER_TEMP/zullo-$endpoint.body"; then bytes="$(wc -c < "$RUNNER_TEMP/zullo-$endpoint.body")"; fi
+            printf '%s: HTTP %s, response bytes %s\n' "/health/$endpoint" "$result" "$bytes"
+            if test "$result" = 200 && test "$(cat "$RUNNER_TEMP/zullo-$endpoint.body")" = Healthy; then
+              printf '%s: HTTP 200 Healthy\n' "/health/$endpoint"
+              printf -- '- `%s/health/%s`: HTTP 200 Healthy\n' "$api" "$endpoint" >> "$GITHUB_STEP_SUMMARY"
+            else
+              printf -- '- `%s/health/%s`: NOT VERIFIED (HTTP %s)\n' "$api" "$endpoint" "$result" >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+            fi
+          done
+          exit "$failed"
